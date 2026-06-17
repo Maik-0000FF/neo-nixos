@@ -1,0 +1,342 @@
+#!/usr/bin/env bash
+# neo - NixOS Equalize Operations: keep your repos in sync with a central git remote.
+# Copyright (C) 2026 Maik-0000FF
+#
+# This program is free software: you can redistribute it and/or modify it under the
+# terms of the GNU General Public License as published by the Free Software Foundation,
+# either version 3 of the License, or (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT ANY
+# WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+# PARTICULAR PURPOSE. See the GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License along with this
+# program. If not, see <https://www.gnu.org/licenses/>.
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Keep a set of git repositories (e.g. your NixOS config and your dotfiles) in sync
+# with one central git remote, with apt-style commands. Every command first scans all
+# configured repos and lists, per repo, what is out of sync.
+#
+#   neo update    Read-only status of all repos
+#   neo commit    Commit uncommitted changes with a generated message (host + date + time)
+#   neo upgrade   Pull from the remote, resolve divergence by rebase, then run the apply command
+#   neo push      Push local commits to the remote
+#   neo help      This help
+#
+# Runs as your user (uses your SSH identity and your repos); it refuses to run as root.
+# commit and push are separate steps on purpose. pull is fast-forward only; nothing is
+# ever overwritten without asking. Configuration: ${XDG_CONFIG_HOME:-~/.config}/neo/config
+set -uo pipefail   # no errexit: a single failing repo must not abort the run
+
+CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/neo/config"
+
+REPOS=()
+REBUILD_CMD=()
+FLAKE_DIR=""
+FLAKE_RELOCK_INPUT=""
+
+if [ -f "$CONFIG" ]; then
+  # shellcheck source=/dev/null
+  . "$CONFIG"
+fi
+
+if [ "${#REPOS[@]}" -eq 0 ]; then
+  echo "neo: no repositories configured." >&2
+  echo "     Copy config.example to '$CONFIG' and set REPOS." >&2
+  exit 1
+fi
+
+INCOMING=()    # repos with commits on the remote you don't have (pull, clean fast-forward)
+OUTGOING=()    # repos with local commits not on the remote (push)
+DIVERGED=()    # repos with local AND remote commits (rebase needed)
+DIRTY=()       # repos with uncommitted changes (commit first)
+
+short() { printf '%s' "${1/#$HOME/\~}"; }           # ~ instead of /home/<user>
+
+ask() {                                              # returns 0 = yes; empty/Enter = no
+  local answer
+  read -r -p "$1 [y/N] " answer || return 1
+  [[ "$answer" =~ ^[yY] ]]
+}
+
+# Explain a failed fetch/pull/push from the git output.
+# $1 = action, $2 = repo path, $3 = git output
+explain() {
+  local action="$1" name output="$3"
+  name="$(short "$2")"
+  echo "     git says:"
+  printf '%s\n' "$output" | sed 's/^/       | /'
+  echo "     Why $action failed and how to fix it:"
+  case "$output" in
+    *non-fast-forward*|*"[rejected]"*|*"fetch first"*|*"Updates were rejected"*)
+      echo "       The remote has commits you don't have locally (e.g. pushed from"
+      echo "       another machine). Git refuses to overwrite. Pull first, then retry:"
+      echo "         neo upgrade   (or: git -C $name pull --ff-only)"
+      echo "       If both sides have commits (diverged), reconcile by rebase:"
+      echo "         git -C $name pull --rebase   # resolve conflicts, then neo push"
+      ;;
+    *"Permission denied"*|*"Authentication failed"*)
+      echo "       Authentication to the remote failed. With a password you may have"
+      echo "       mistyped or cancelled it - just retry. With a key: is the right key"
+      echo "       in ~/.ssh and present in the server's ~/.ssh/authorized_keys?"
+      ;;
+    *"Could not resolve hostname"*|*"Name or service not known"*|*"Connection timed out"*|*"Connection refused"*|*"No route to host"*)
+      echo "       The remote host is unreachable. Is it up and on the network? Does its"
+      echo "       name resolve (try: ping <host>)? If you rely on mDNS/.local on a"
+      echo "       foreign network it may not resolve - try the IP instead."
+      ;;
+    *denyCurrentBranch*|*"refusing to update checked out branch"*)
+      echo "       The remote repo refuses pushes to its checked-out branch. On the"
+      echo "       server, allow it once (run inside that repo):"
+      echo "         git config receive.denyCurrentBranch updateInstead"
+      ;;
+    *"unstaged changes"*|*"working tree"*|*"dirty"*)
+      echo "       The remote repo's working tree is dirty, so push-to-deploy refuses."
+      echo "       Clean it on the server, then push again:"
+      echo "         git status   #  git checkout -- .   (discard unwanted changes)"
+      ;;
+    *)
+      echo "       Unknown error (see output above). Often: pull first (neo upgrade),"
+      echo "       then retry. Otherwise inspect the output."
+      ;;
+  esac
+}
+
+# Scan all repos, fill INCOMING/OUTGOING/DIVERGED/DIRTY and print the status list.
+scan() {
+  INCOMING=()
+  OUTGOING=()
+  DIVERGED=()
+  DIRTY=()
+  echo "== Status of all repos =="
+  local repo name behind ahead dirty output
+  for repo in "${REPOS[@]}"; do
+    name="$(short "$repo")"
+    if [ ! -d "$repo/.git" ]; then
+      printf '  %-24s skipped (not a git repo)\n' "$name"; continue
+    fi
+    if ! output="$(LC_ALL=C git -C "$repo" fetch 2>&1)"; then
+      printf '  %-24s ! fetch failed\n' "$name"
+      explain fetch "$repo" "$output"; continue
+    fi
+    if ! git -C "$repo" rev-parse --abbrev-ref '@{u}' >/dev/null 2>&1; then
+      printf '  %-24s ! no upstream set\n' "$name"; continue
+    fi
+    behind="$(git -C "$repo" rev-list --count 'HEAD..@{u}' 2>/dev/null || echo 0)"
+    ahead="$(git -C "$repo" rev-list --count '@{u}..HEAD' 2>/dev/null || echo 0)"
+    dirty=""
+    if [ -n "$(git -C "$repo" status --porcelain 2>/dev/null)" ]; then
+      dirty="  (uncommitted changes)"; DIRTY+=("$repo")
+    fi
+    if [ "$behind" -gt 0 ] && [ "$ahead" -gt 0 ]; then
+      printf '  %-24s diverged: %s from remote / %s local%s\n' "$name" "$behind" "$ahead" "$dirty"
+      DIVERGED+=("$repo")
+    elif [ "$behind" -gt 0 ]; then
+      printf '  %-24s %s update(s) from remote%s\n' "$name" "$behind" "$dirty"; INCOMING+=("$repo")
+    elif [ "$ahead" -gt 0 ]; then
+      printf '  %-24s %s local commit(s)%s\n' "$name" "$ahead" "$dirty"; OUTGOING+=("$repo")
+    else
+      printf '  %-24s up to date%s\n' "$name" "$dirty"
+    fi
+  done
+}
+
+# Offer a guarded 'git pull --rebase' for each diverged repo. Replays your local commits
+# on top of the remote. Success -> repo is pushable (added to OUTGOING). Conflict or
+# dirty tree -> clean stop with instructions; nothing is lost.
+offer_rebase() {
+  [ "${#DIVERGED[@]}" -eq 0 ] && return 0
+  local repo name output
+  echo
+  echo "-- Diverged repos (local AND remote commits) --"
+  for repo in "${DIVERGED[@]}"; do
+    name="$(short "$repo")"
+    echo "  $name:"
+    echo "    from remote (incoming):"
+    git -C "$repo" log --oneline --no-decorate 'HEAD..@{u}' | sed 's/^/      /'
+    echo "    local (yours, replayed on top):"
+    git -C "$repo" log --oneline --no-decorate '@{u}..HEAD' | sed 's/^/      /'
+  done
+  echo
+  echo "  Rebase replays your local commits on top of the remote. Requires a clean"
+  echo "  working tree (commit or stash uncommitted changes first)."
+  if ! ask "Run 'git pull --rebase' for the diverged repos now?"; then
+    echo "  skipped (still diverged, resolve later)."
+    return 0
+  fi
+  for repo in "${DIVERGED[@]}"; do
+    name="$(short "$repo")"
+    printf '  -> rebase %s ... ' "$name"
+    if output="$(LC_ALL=C git -C "$repo" pull --rebase 2>&1)"; then
+      echo "ok (now pushable)"
+      OUTGOING+=("$repo")
+    else
+      echo "! stopped"
+      printf '%s\n' "$output" | sed 's/^/       | /'
+      echo "     Stopped. Common causes and fix:"
+      echo "       - conflict: resolve the files (git -C $name status), then"
+      echo "           git -C $name add <file>   &&   git -C $name rebase --continue"
+      echo "         then: neo push"
+      echo "       - dirty tree: git -C $name stash, retry, then git -C $name stash pop"
+      echo "       - undo everything: git -C $name rebase --abort"
+    fi
+  done
+}
+
+cmd_update() {
+  scan
+  echo
+  if [ "${#INCOMING[@]}" -eq 0 ] && [ "${#OUTGOING[@]}" -eq 0 ] && [ "${#DIVERGED[@]}" -eq 0 ] && [ "${#DIRTY[@]}" -eq 0 ]; then
+    echo "== all in sync, nothing to do =="
+  else
+    [ "${#DIRTY[@]}" -gt 0 ]    && echo "Uncommitted -> commit with:  neo commit"
+    [ "${#INCOMING[@]}" -gt 0 ] && echo "To pull from remote:         neo upgrade"
+    [ "${#OUTGOING[@]}" -gt 0 ] && echo "To push local commits:       neo push"
+    [ "${#DIVERGED[@]}" -gt 0 ] && echo "Diverged (rebase needed):    neo upgrade or neo push offer it"
+  fi
+}
+
+# Commit each repo's uncommitted changes with a generated message (host + date + time).
+# Shows the changed files and the message and asks first. Separate from push on purpose.
+cmd_commit() {
+  local repo name msg output any=0
+  echo "== Repos with uncommitted changes =="
+  for repo in "${REPOS[@]}"; do
+    [ -d "$repo/.git" ] || continue
+    [ -n "$(git -C "$repo" status --porcelain)" ] || continue
+    any=1
+    name="$(short "$repo")"
+    msg="${HOSTNAME:-$(uname -n)} $(date '+%Y-%m-%d %H:%M:%S')"
+    echo
+    echo "  $name:"
+    git -C "$repo" status --short | sed 's/^/    /'
+    echo "    message: $msg"
+    if ask "  Commit everything in $name?"; then
+      git -C "$repo" add -A
+      if output="$(git -C "$repo" commit -m "$msg" 2>&1)"; then
+        echo "    committed: $(git -C "$repo" rev-parse --short HEAD)"
+      else
+        echo "    ! commit failed:"
+        printf '%s\n' "$output" | sed 's/^/      | /'
+        echo "      Often a pre-commit hook. Inspect, fix, retry. Bypass once:"
+        echo "        git -C $name commit --no-verify -m \"$msg\""
+      fi
+    else
+      echo "    skipped."
+    fi
+  done
+  [ "$any" -eq 0 ] && echo "  (nothing uncommitted)"
+}
+
+cmd_upgrade() {
+  scan
+  local repo output
+  if [ "${#INCOMING[@]}" -gt 0 ]; then
+    echo
+    echo "-- Updates from remote --"
+    for repo in "${INCOMING[@]}"; do
+      echo "  $(short "$repo"):"
+      git -C "$repo" log --oneline --no-decorate 'HEAD..@{u}' | sed 's/^/    /'
+    done
+    if ask "Pull these updates?"; then
+      for repo in "${INCOMING[@]}"; do
+        printf '  -> pull %s ... ' "$(short "$repo")"
+        if output="$(LC_ALL=C git -C "$repo" pull --ff-only 2>&1)"; then
+          echo "ok"
+        else
+          echo "! failed"; explain pull "$repo" "$output"
+        fi
+      done
+    else
+      echo "  skipped."
+    fi
+  else
+    echo
+    echo "Nothing to fast-forward from the remote."
+  fi
+
+  offer_rebase
+
+  if [ "${#REBUILD_CMD[@]}" -gt 0 ]; then
+    echo
+    if ask "Apply now?  (${REBUILD_CMD[*]})"; then
+      if [ -n "$FLAKE_DIR" ] && [ -n "$FLAKE_RELOCK_INPUT" ]; then
+        # Re-lock a local flake input (e.g. a git+file dotfiles input) to the freshly
+        # pulled state, else the build uses the old pinned revision.
+        ( cd "$FLAKE_DIR" && nix flake update "$FLAKE_RELOCK_INPUT" )
+      fi
+      "${REBUILD_CMD[@]}"
+    else
+      echo "apply skipped."
+    fi
+  fi
+}
+
+cmd_push() {
+  scan
+  local repo output
+  offer_rebase
+  if [ "${#DIRTY[@]}" -gt 0 ]; then
+    echo
+    echo "Note: uncommitted changes (push only sends commits). Commit first:"
+    echo "  neo commit   (or git commit). Affected:"
+    for repo in "${DIRTY[@]}"; do echo "    $(short "$repo")"; done
+  fi
+  if [ "${#OUTGOING[@]}" -eq 0 ]; then
+    echo
+    if [ "${#DIVERGED[@]}" -gt 0 ]; then
+      echo "Nothing pushed: resolve diverged repos first (rebase above)."
+    else
+      echo "Nothing to push."
+    fi
+    return
+  fi
+  echo
+  echo "-- Local commits not yet on the remote --"
+  for repo in "${OUTGOING[@]}"; do
+    echo "  $(short "$repo"):"
+    git -C "$repo" log --oneline --no-decorate '@{u}..HEAD' | sed 's/^/    /'
+  done
+  if ask "Push to the remote?"; then
+    for repo in "${OUTGOING[@]}"; do
+      printf '  -> push %s ... ' "$(short "$repo")"
+      if output="$(LC_ALL=C git -C "$repo" push 2>&1)"; then
+        echo "ok"
+      else
+        echo "! failed"; explain push "$repo" "$output"
+      fi
+    done
+  else
+    echo "  skipped."
+  fi
+}
+
+if [ "$(id -u)" -eq 0 ]; then
+  echo "neo: do not run with sudo - it runs as you (your SSH identity, your repos)." >&2
+  echo "The apply step in 'neo upgrade' escalates with sudo on its own." >&2
+  exit 1
+fi
+
+case "${1:-help}" in
+  update)        cmd_update ;;
+  commit)        cmd_commit ;;
+  upgrade)       cmd_upgrade ;;
+  push)          cmd_push ;;
+  help|-h|--help)
+    cat <<'EOF'
+neo - NixOS Equalize Operations: keep your repos in sync with a central git remote.
+  neo update    Read-only status of all repos
+  neo commit    Commit uncommitted changes (generated message: host + date + time)
+  neo upgrade   Pull from the remote, resolve divergence by rebase, then apply (rebuild)
+  neo push      Push local commits to the remote
+  neo help      This help
+Runs as you, not with sudo. commit and push are separate steps.
+EOF
+    ;;
+  *)
+    echo "Unknown command: ${1}. See 'neo help'." >&2
+    exit 1
+    ;;
+esac

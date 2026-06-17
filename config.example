@@ -1,0 +1,23 @@
+# neo configuration - copy to ${XDG_CONFIG_HOME:-~/.config}/neo/config and edit.
+# This file is sourced by neo as plain bash.
+# shellcheck shell=bash
+# shellcheck disable=SC2034  # these variables are consumed by neo after sourcing
+
+# Repositories to keep in sync (absolute paths). Each must use your central remote
+# as its 'origin' (e.g. a self-hosted git server, reached via an SSH host alias).
+REPOS=(
+  "$HOME/.config/nixos"
+  "$HOME/dotfiles"
+)
+
+# Optional: command run by 'neo upgrade' after pulling, to apply the changes.
+# Leave as an empty array () to skip the apply step (upgrade then only pulls/rebases).
+# Example for a NixOS flake (the hostname selects the configuration automatically):
+REBUILD_CMD=(sudo nixos-rebuild switch --flake "$HOME/.config/nixos" --impure)
+
+# Optional: re-lock a local flake input before the rebuild. Useful when one of your
+# repos is consumed as a local 'git+file' flake input (e.g. dotfiles), so the build
+# picks up the freshly pulled state instead of an old pinned revision.
+# Leave both empty to skip.
+FLAKE_DIR="$HOME/.config/nixos"
+FLAKE_RELOCK_INPUT="dotfiles"
