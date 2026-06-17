@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# freecad-weekly-update - example updater for neo's `bump` / `outdated` commands.
+#
+# Finds the newest FreeCAD weekly that ships a Linux x86_64 AppImage and writes
+# url + hash + version into the pin file (default: ~/.config/nixos/pkgs/freecad-weekly.nix).
+# With --check it only reports whether a newer version exists (used by `neo outdated`),
+# without writing anything.
+#
+# Register it in your neo config:   BUMP_CMDS=( freecad-weekly-update )
+# Requires: curl, jq, coreutils (basenc/base64/tr/head), sed, grep.
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+set -euo pipefail
+
+CHECK=0
+if [ "${1:-}" = "--check" ]; then CHECK=1; shift; fi   # report only, do not write
+PKGFILE="${1:-$HOME/.config/nixos/pkgs/freecad-weekly.nix}"
+API="https://api.github.com/repos/FreeCAD/FreeCAD/releases?per_page=40"
+
+[ -f "$PKGFILE" ] || { echo "freecad-weekly-update: pin file not found: $PKGFILE" >&2; exit 1; }
+
+# Newest weekly-* release that actually carries a Linux x86_64 AppImage asset
+# (skips incomplete builds where that asset is not uploaded yet).
+json="$(curl -fsSL -H "Accept: application/vnd.github+json" "$API")"
+sel="$(printf '%s' "$json" | jq -r '
+  [ .[] | select(.tag_name | startswith("weekly-")) ]
+  | map(select(.assets | any(.name | test("Linux-x86_64.*\\.AppImage$"))))
+  | .[0] | select(. != null)
+  | "\(.tag_name)\t\(.assets[] | select(.name | test("Linux-x86_64.*\\.AppImage$")) | .browser_download_url)"
+')"
+[ -n "$sel" ] || { echo "freecad-weekly-update: no weekly with a Linux x86_64 AppImage found." >&2; exit 1; }
+
+tag="${sel%%$'\t'*}"
+url="${sel#*$'\t'}"
+version="${tag#weekly-}"
+cur="$(sed -n 's/.*version = "\(.*\)";.*/\1/p' "$PKGFILE" | head -n1)"
+
+if [ "$CHECK" -eq 1 ]; then
+  if [ "$version" = "$cur" ]; then
+    echo "freecad-weekly: $cur (up to date)"
+  else
+    echo "freecad-weekly: $cur -> $version available"
+  fi
+  exit 0
+fi
+
+if [ "$version" = "$cur" ]; then
+  echo "Already current: $version (nothing to do)."
+  exit 0
+fi
+
+hex="$(curl -fsSL "$url-SHA256.txt" | { read -r h _; printf '%s' "$h"; })"
+printf '%s' "$hex" | grep -qiE '^[0-9a-f]{64}$' || { echo "freecad-weekly-update: unexpected SHA256 ('$hex')." >&2; exit 1; }
+sri="sha256-$(printf '%s' "$hex" | tr '[:lower:]' '[:upper:]' | basenc --base16 --decode | base64 -w0)"
+
+sed -i \
+  -e "s|version = \".*\";|version = \"$version\";|" \
+  -e "s|url = \".*\";|url = \"$url\";|" \
+  -e "s|hash = \"sha256-.*\";|hash = \"$sri\";|" \
+  "$PKGFILE"
+
+echo "Updated: $cur -> $version"
+echo "  url:  $url"
+echo "  hash: $sri"
+echo "Next: neo commit, neo push, then run 'neo upgrade' on each machine."

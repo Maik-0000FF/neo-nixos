@@ -23,6 +23,8 @@
 #   neo commit    Commit uncommitted changes with a generated message (host + date + time)
 #   neo upgrade   Pull from the remote, resolve divergence by rebase, then run the apply command
 #   neo push      Push local commits to the remote
+#   neo outdated  Read-only: check pinned sources (BUMP_CMDS) for newer versions
+#   neo bump      Update pinned sources (e.g. an AppImage url+hash)
 #   neo help      This help
 #
 # Runs as your user (uses your SSH identity and your repos); it refuses to run as root.
@@ -36,6 +38,7 @@ REPOS=()
 REBUILD_CMD=()
 FLAKE_DIR=""
 FLAKE_RELOCK_INPUT=""
+BUMP_CMDS=()   # commands that refresh pinned sources (see neo bump / neo outdated)
 
 if [ -f "$CONFIG" ]; then
   # shellcheck source=/dev/null
@@ -313,6 +316,55 @@ cmd_push() {
   fi
 }
 
+# Check pinned sources (each BUMP_CMD run with --check) for newer versions, read-only.
+# The pin-side counterpart to 'neo update': look first (outdated), then apply (bump).
+cmd_outdated() {
+  if [ "${#BUMP_CMDS[@]}" -eq 0 ]; then
+    echo "No BUMP_CMDS configured (set them in $CONFIG)."
+    return
+  fi
+  echo "== Checking pinned sources =="
+  local cmd
+  for cmd in "${BUMP_CMDS[@]}"; do
+    if ! "$cmd" --check; then
+      echo "  ! '$cmd --check' failed"
+    fi
+  done
+  echo
+  echo "Apply with: neo bump"
+}
+
+# Update pinned sources (BUMP_CMDS), e.g. an AppImage url+hash in a pkgs file, then show
+# what changed. A separate verb on purpose, NOT part of update/upgrade, so a pin only
+# moves when you ask for it. Each BUMP_CMD must also support a --check flag (for outdated).
+cmd_bump() {
+  if [ "${#BUMP_CMDS[@]}" -eq 0 ]; then
+    echo "No BUMP_CMDS configured (set them in $CONFIG)."
+    return
+  fi
+  local cmd
+  for cmd in "${BUMP_CMDS[@]}"; do
+    echo "== bump: $cmd =="
+    if ! "$cmd"; then
+      echo "  ! '$cmd' failed"
+    fi
+    echo
+  done
+  local repo changed=0
+  for repo in "${REPOS[@]}"; do
+    [ -d "$repo/.git" ] || continue
+    [ -n "$(git -C "$repo" status --porcelain 2>/dev/null)" ] || continue
+    changed=1
+    echo "Changed pins in $(short "$repo"):"
+    git -C "$repo" status --short | sed 's/^/  /'
+  done
+  if [ "$changed" -eq 1 ]; then
+    echo "Apply: neo commit, neo push, then 'neo upgrade' on each machine."
+  else
+    echo "No changes, all pins up to date."
+  fi
+}
+
 if [ "$(id -u)" -eq 0 ]; then
   echo "neo: do not run with sudo - it runs as you (your SSH identity, your repos)." >&2
   echo "The apply step in 'neo upgrade' escalates with sudo on its own." >&2
@@ -324,6 +376,8 @@ case "${1:-help}" in
   commit)        cmd_commit ;;
   upgrade)       cmd_upgrade ;;
   push)          cmd_push ;;
+  bump)          cmd_bump ;;
+  outdated)      cmd_outdated ;;
   help|-h|--help)
     cat <<'EOF'
 neo - NixOS Equalize Operations: keep your repos in sync with a central git remote.
@@ -331,6 +385,8 @@ neo - NixOS Equalize Operations: keep your repos in sync with a central git remo
   neo commit    Commit uncommitted changes (generated message: host + date + time)
   neo upgrade   Pull from the remote, resolve divergence by rebase, then apply (rebuild)
   neo push      Push local commits to the remote
+  neo outdated  Read-only: check pinned sources for newer versions
+  neo bump      Update pinned sources (e.g. an AppImage url+hash)
   neo help      This help
 Runs as you, not with sudo. commit and push are separate steps.
 EOF

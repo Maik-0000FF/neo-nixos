@@ -17,6 +17,8 @@ SSH alias, keys, and wiring your repos to it.
 | `neo commit` | Commit uncommitted changes with a generated message (`host date time`). |
 | `neo upgrade` | Pull from the remote, resolve divergence by rebase, then run your apply command. |
 | `neo push` | Push local commits to the remote. |
+| `neo outdated` | Read-only: check pinned sources for newer versions. |
+| `neo bump` | Update pinned sources (e.g. an AppImage url+hash). |
 | `neo help` | Show this help. |
 
 ## Why
@@ -77,6 +79,23 @@ environment.systemPackages = [ inputs.neo-nixos.packages.${pkgs.system}.default 
 - `REBUILD_CMD`: array; command run by `neo upgrade` to apply changes (empty = skip).
 - `FLAKE_DIR` / `FLAKE_RELOCK_INPUT`: optional; re-lock a local flake input before the
   rebuild (handy when a repo is consumed as a `git+file` flake input, e.g. dotfiles).
+- `BUMP_CMDS`: optional; updater commands for pinned sources (see below).
+
+## Pinned sources
+
+Besides git repos, neo can manage *pinned sources*: things you fetch by url + hash (for
+example an AppImage of an upstream build your distro does not package). `neo outdated`
+checks them for newer versions (read-only); `neo bump` writes the new pin. These are
+separate verbs from the git ones on purpose, so a pin moves only when you ask.
+
+Register one or more updater commands in your config:
+
+```sh
+BUMP_CMDS=( freecad-weekly-update )
+```
+
+Each must support a `--check` flag (report only, no write). See
+[examples/freecad-weekly/](examples/freecad-weekly/) for a complete, working example.
 
 ## Requirements
 

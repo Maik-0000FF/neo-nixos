@@ -21,3 +21,11 @@ REBUILD_CMD=(sudo nixos-rebuild switch --flake "$HOME/.config/nixos" --impure)
 # Leave both empty to skip.
 FLAKE_DIR="$HOME/.config/nixos"
 FLAKE_RELOCK_INPUT="dotfiles"
+
+# Optional: commands that refresh pinned sources (e.g. an AppImage url+hash in a pkgs
+# file). 'neo bump' runs them to write the new pin; 'neo outdated' runs each with --check
+# to report only (no write). Each command must support that --check flag.
+# See examples/freecad-weekly/ for a complete, working example.
+BUMP_CMDS=(
+  # freecad-weekly-update
+)
