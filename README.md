@@ -1,10 +1,13 @@
-# neo — NixOS Equalize Operations
+# neo: NixOS Equalize Operations
 
 Keep your NixOS configuration, your dotfiles, and any other git repositories in sync
-across machines through one central git remote — with apt-style commands.
+across machines through one central git remote, with apt-style commands.
 
 `neo` treats a configured set of git repos as a single unit. Every command first scans
 all of them and shows, per repo, what is out of sync, so nothing happens behind your back.
+
+New here? See **[SETUP.md](SETUP.md)** for a full walkthrough: a self-hosted git hub, an
+SSH alias, keys, and wiring your repos to it.
 
 ## Commands
 
@@ -21,14 +24,14 @@ all of them and shows, per repo, what is out of sync, so nothing happens behind 
 If you run more than one machine, your NixOS config and dotfiles drift apart. neo is a
 tiny, safe "package manager" for your own repositories against a remote you control (for
 example a self-hosted git server on a Raspberry Pi): see what changed, commit, pull and
-apply, or push — without remembering per-repo git commands on each machine.
+apply, or push, without remembering per-repo git commands on each machine.
 
 ## Safety
 
-- pull is **fast-forward only** — it never auto-merges.
+- pull is **fast-forward only**, it never auto-merges.
 - divergence (local *and* remote commits) is detected and resolved with a guarded
   `git pull --rebase` that stops cleanly on conflict and tells you exactly what to do.
-- prompts **default to No** — only `y`/`Y` confirms, so a stray Enter never acts.
+- prompts **default to No**, only `y`/`Y` confirms, so a stray Enter never acts.
 - on any fetch/pull/push error the real git output is shown together with a plain-language
   explanation and the fix.
 - neo runs **as your user** (your SSH identity, your repos) and refuses to run as root.
@@ -50,6 +53,8 @@ cp config.example ~/.config/neo/config
 $EDITOR ~/.config/neo/config
 ```
 
+Then follow **[SETUP.md](SETUP.md)** to set up the hub and wire your repos to it.
+
 ### NixOS / Nix
 
 Run it straight from the flake:
@@ -61,16 +66,16 @@ nix run github:Maik-0000FF/neo-nixos -- update
 or add the package to `environment.systemPackages`:
 
 ```nix
-environment.systemPackages = [ inputs.neo.packages.${pkgs.system}.default ];
+environment.systemPackages = [ inputs.neo-nixos.packages.${pkgs.system}.default ];
 ```
 
 ## Configuration
 
 `~/.config/neo/config` is sourced as bash (see `config.example`):
 
-- `REPOS` — array of repo paths to sync. Each must use your central remote as `origin`.
-- `REBUILD_CMD` — array; command run by `neo upgrade` to apply changes (empty = skip).
-- `FLAKE_DIR` / `FLAKE_RELOCK_INPUT` — optional; re-lock a local flake input before the
+- `REPOS`: array of repo paths to sync. Each must use your central remote as `origin`.
+- `REBUILD_CMD`: array; command run by `neo upgrade` to apply changes (empty = skip).
+- `FLAKE_DIR` / `FLAKE_RELOCK_INPUT`: optional; re-lock a local flake input before the
   rebuild (handy when a repo is consumed as a `git+file` flake input, e.g. dotfiles).
 
 ## Requirements
