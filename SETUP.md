@@ -1,8 +1,11 @@
 # Setting up neo with a self-hosted git hub
 
-A complete, generic walkthrough: a central git server you control, SSH access by a
-stable name, your repos wired to it, and the daily loop. Replace the placeholders
+A complete walkthrough: a central git server (the hub) you control, SSH access by a stable
+name, your NixOS machines wired to it, and the daily loop. Replace the placeholders
 (`hub`, `myhub.local`, `youruser`, the repo names) with your own.
+
+The hub is just a server running git (a Raspberry Pi, NAS, or VPS), so its setup is plain
+shell. The client side runs neo and is NixOS, so it is shown declaratively.
 
 ## 1. Create the hub repos
 
@@ -29,21 +32,31 @@ hides which one you pick:
 - Most portable: give the hub a unique mDNS hostname, so it is reachable as
   `<name>.local` on any LAN without configuration. Pick a distinctive name (avoid generic
   ones like `server`, which collide over mDNS and get auto-renamed). The hub needs an mDNS
-  responder (avahi, shipped by default on Raspberry Pi OS and most distros); each client
-  needs mDNS resolution (avahi plus nss-mdns).
+  responder (avahi, shipped by default on Raspberry Pi OS). Each NixOS client needs mDNS
+  resolution, declared once:
+
+```nix
+services.avahi = { enable = true; nssmdns4 = true; openFirewall = true; };
+```
 
 ## 3. One SSH alias for the hub
 
-Add a host alias to `~/.ssh/config` on each machine. All git remotes then use the short
-handle `hub`, and if the hub's name or address ever changes you edit a single line:
+Give the hub one short alias `hub` that all git remotes use; if its name or address ever
+changes you update a single place. On NixOS, declare it (Home Manager shown; put the
+hostname in a `let` binding so a rename stays a one-line change):
 
+```nix
+programs.ssh.matchBlocks."hub" = {
+  hostname = "myhub.local";
+  user = "youruser";
+  identityFile = "~/.ssh/hub_ed25519";
+  identitiesOnly = true;
+};
 ```
-Host hub
-    HostName myhub.local
-    User youruser
-    IdentityFile ~/.ssh/hub_ed25519
-    IdentitiesOnly yes
-```
+
+Rebuild, and `~/.ssh/config` gets the alias. Without Home Manager, write the same block
+into `~/.ssh/config` by hand (`Host hub`, `HostName myhub.local`, `User youruser`,
+`IdentityFile ~/.ssh/hub_ed25519`, `IdentitiesOnly yes`).
 
 ## 4. Keyless access with an SSH key
 
@@ -92,18 +105,6 @@ neo upgrade   # pull from the hub and apply (rebuild)
 
 A typical loop: on machine A run `neo commit` then `neo push`; on machine B run
 `neo upgrade`. Run `neo update` any time to see the state of all repos at once.
-
-## NixOS note
-
-On NixOS you can declare the pieces instead of editing files by hand. Enable mDNS once:
-
-```nix
-services.avahi = { enable = true; nssmdns4 = true; openFirewall = true; };
-```
-
-and define the SSH alias declaratively (system-wide via `programs.ssh.extraConfig`, or per
-user via Home Manager `programs.ssh`). Keeping the hub name in one place (a `let` binding
-or a single attribute) means a rename or a new hub is a one-line change.
 
 ## Troubleshooting
 

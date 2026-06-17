@@ -1,5 +1,9 @@
 # neo: NixOS Equalize Operations
 
+<p align="center">
+  <img src="https://img.shields.io/badge/NixOS-flake-5277C3?style=for-the-badge&logo=nixos&logoColor=white" height="48" alt="NixOS flake">
+</p>
+
 Keep your NixOS configuration, your dotfiles, and any other git repositories in sync
 across machines through one central git remote, with apt-style commands.
 
@@ -41,35 +45,51 @@ apply, or push, without remembering per-repo git commands on each machine.
 
 ## Install
 
-Copy the script onto your `PATH`:
+neo targets NixOS with flakes.
+
+Try it once without installing anything:
 
 ```sh
-install -Dm755 neo ~/.local/bin/neo
+nix run github:Maik-0000FF/neo-nixos -- help
 ```
 
-Create your config from the example:
+Install it permanently in your system flake:
+
+1. Add the input near the top of your `flake.nix`:
+
+   ```nix
+   inputs.neo-nixos.url = "github:Maik-0000FF/neo-nixos";
+   ```
+
+2. Pass `inputs` to your modules, if you do not already, in your `nixosSystem` call:
+
+   ```nix
+   specialArgs = { inherit inputs; };
+   ```
+
+3. Add the package in any module that receives `inputs`:
+
+   ```nix
+   environment.systemPackages = [ inputs.neo-nixos.packages.${pkgs.system}.default ];
+   ```
+
+4. Rebuild (`neo` is on your PATH afterwards):
+
+   ```sh
+   sudo nixos-rebuild switch --flake .#<your-host>
+   ```
+
+### Configure it
 
 ```sh
 mkdir -p ~/.config/neo
-cp config.example ~/.config/neo/config
+curl -fsSL https://raw.githubusercontent.com/Maik-0000FF/neo-nixos/main/config.example \
+  -o ~/.config/neo/config
 $EDITOR ~/.config/neo/config
 ```
 
-Then follow **[SETUP.md](SETUP.md)** to set up the hub and wire your repos to it.
-
-### NixOS / Nix
-
-Run it straight from the flake:
-
-```sh
-nix run github:Maik-0000FF/neo-nixos -- update
-```
-
-or add the package to `environment.systemPackages`:
-
-```nix
-environment.systemPackages = [ inputs.neo-nixos.packages.${pkgs.system}.default ];
-```
+Set at least `REPOS`; see [Configuration](#configuration) for every option. Then follow
+**[SETUP.md](SETUP.md)** to create the hub and wire your repos to it.
 
 ## Configuration
 
@@ -99,7 +119,8 @@ Each must support a `--check` flag (report only, no write). See
 
 ## Requirements
 
-`bash`, `git`, `openssh`, `coreutils`. The apply step needs whatever `REBUILD_CMD` uses.
+`bash`, `git`, `openssh`, `coreutils` (all bundled by the flake package). The apply step
+needs whatever `REBUILD_CMD` uses.
 
 ## Name
 
