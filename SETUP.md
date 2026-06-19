@@ -106,6 +106,38 @@ neo upgrade   # pull from the hub and apply (rebuild)
 A typical loop: on machine A run `neo commit` then `neo push`; on machine B run
 `neo upgrade`. Run `neo update` any time to see the state of all repos at once.
 
+## 8. Adding another repo later
+
+Bringing a new repo under neo (a new project, another config directory) is the same
+wiring as above, for one repo:
+
+1. Create it on the hub (step 1), once:
+
+   ```sh
+   # on the hub:
+   mkdir -p ~/git-repos/<name>
+   git -C ~/git-repos/<name> init -b main
+   git -C ~/git-repos/<name> config receive.denyCurrentBranch updateInstead
+   ```
+
+2. Point its `origin` at the hub alias and push (step 5):
+
+   ```sh
+   git -C <path> remote add origin hub:git-repos/<name>
+   git -C <path> push -u origin main
+   ```
+
+3. Add its path to `REPOS` in `~/.config/neo/config`. If a change to it should trigger
+   your apply step (`REBUILD_CMD`), add the same path to `BUILD_REPOS` too:
+
+   ```sh
+   REPOS=( "$HOME/.config/nixos" "$HOME/dotfiles" "<path>" )
+   ```
+
+`neo update` now lists the new repo alongside the others. On every other machine, clone it
+once (`git clone hub:git-repos/<name> <path>`) and add the same path to that machine's
+config.
+
 ## Troubleshooting
 
 - `Could not resolve hostname ...local`: mDNS is not resolving. Check that the hub
