@@ -51,6 +51,20 @@ if [ "${#REPOS[@]}" -eq 0 ]; then
   exit 1
 fi
 
+# Color only when stdout is a terminal and NO_COLOR is unset (so pipes/logs/redirects stay
+# clean). Pass color codes as printf ARGUMENTS, never inside the format string (this keeps
+# SC2059 quiet). Direction/action markers are plain ASCII, so no special font is needed:
+#   I_IN  (cyan)    -> pull from remote        -> neo upgrade
+#   I_OUT (green)   <- push from this machine  -> neo push
+#   I_DIV (magenta) <> diverged (rebase)       I_COMMIT (yellow) * uncommitted
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+  C_RESET=$'\033[0m'; C_DIM=$'\033[2m'
+  C_IN=$'\033[36m'; C_OUT=$'\033[32m'; C_DIV=$'\033[35m'; C_DIRTY=$'\033[33m'; C_ERR=$'\033[31m'
+else
+  C_RESET=''; C_DIM=''; C_IN=''; C_OUT=''; C_DIV=''; C_DIRTY=''; C_ERR=''
+fi
+I_IN='->'; I_OUT='<-'; I_DIV='<>'; I_PULL='->'; I_PUSH='->'; I_COMMIT='*'
+
 INCOMING=()    # repos with commits on the remote you don't have (pull, clean fast-forward)
 OUTGOING=()    # repos with local commits not on the remote (push)
 DIVERGED=()    # repos with local AND remote commits (rebase needed)
@@ -114,34 +128,45 @@ scan() {
   DIVERGED=()
   DIRTY=()
   echo "== Status of all repos =="
+  printf '  Legend:  %s%s%s  pull from remote (neo upgrade)\n' "$C_IN" "$I_IN" "$C_RESET"
+  printf '           %s%s%s  push from this machine (neo push)\n' "$C_OUT" "$I_OUT" "$C_RESET"
+  printf '           %s%s%s  diverged, both sides have commits (rebase)\n' "$C_DIV" "$I_DIV" "$C_RESET"
+  printf '           %s%s%s   uncommitted changes here (neo commit)\n' "$C_DIRTY" "$I_COMMIT" "$C_RESET"
+  echo
+  # Columns: name | direction arrow | state | -> action. The arrow shows at a glance where
+  # it comes from; the action says what to do. Color codes always as printf %s arguments
+  # (keep the format string literal, else shellcheck SC2059 complains).
   local repo name behind ahead dirty output
   for repo in "${REPOS[@]}"; do
     name="$(short "$repo")"
     if [ ! -d "$repo/.git" ]; then
-      printf '  %-24s skipped (not a git repo)\n' "$name"; continue
+      printf '  %-24s %sskipped (not a git repo)%s\n' "$name" "$C_DIM" "$C_RESET"; continue
     fi
     if ! output="$(LC_ALL=C git -C "$repo" fetch 2>&1)"; then
-      printf '  %-24s ! fetch failed\n' "$name"
+      printf '  %-24s %s! fetch failed%s\n' "$name" "$C_ERR" "$C_RESET"
       explain fetch "$repo" "$output"; continue
     fi
     if ! git -C "$repo" rev-parse --abbrev-ref '@{u}' >/dev/null 2>&1; then
-      printf '  %-24s ! no upstream set\n' "$name"; continue
+      printf '  %-24s %s! no upstream set%s\n' "$name" "$C_ERR" "$C_RESET"; continue
     fi
     behind="$(git -C "$repo" rev-list --count 'HEAD..@{u}' 2>/dev/null || echo 0)"
     ahead="$(git -C "$repo" rev-list --count '@{u}..HEAD' 2>/dev/null || echo 0)"
-    dirty=""
+    dirty=0
     if [ -n "$(git -C "$repo" status --porcelain 2>/dev/null)" ]; then
-      dirty="  (uncommitted changes)"; DIRTY+=("$repo")
+      dirty=1; DIRTY+=("$repo")
     fi
     if [ "$behind" -gt 0 ] && [ "$ahead" -gt 0 ]; then
-      printf '  %-24s diverged: %s from remote / %s local%s\n' "$name" "$behind" "$ahead" "$dirty"
+      printf '  %-24s %s%s %-24s%s %s%s%s %s\n' "$name" "$C_DIV" "$I_DIV" "$behind from remote / $ahead local" "$C_RESET" "$C_DIV" "$I_PULL" "$C_RESET" "neo upgrade (offers rebase)"
       DIVERGED+=("$repo")
     elif [ "$behind" -gt 0 ]; then
-      printf '  %-24s %s update(s) from remote%s\n' "$name" "$behind" "$dirty"; INCOMING+=("$repo")
+      printf '  %-24s %s%s %-24s%s %s%s%s %s\n' "$name" "$C_IN" "$I_IN" "$behind from remote" "$C_RESET" "$C_IN" "$I_PULL" "$C_RESET" "neo upgrade"; INCOMING+=("$repo")
     elif [ "$ahead" -gt 0 ]; then
-      printf '  %-24s %s local commit(s)%s\n' "$name" "$ahead" "$dirty"; OUTGOING+=("$repo")
+      printf '  %-24s %s%s %-24s%s %s%s%s %s\n' "$name" "$C_OUT" "$I_OUT" "$ahead from this machine" "$C_RESET" "$C_OUT" "$I_PUSH" "$C_RESET" "neo push"; OUTGOING+=("$repo")
     else
-      printf '  %-24s up to date%s\n' "$name" "$dirty"
+      printf '  %-24s %s  up to date%s\n' "$name" "$C_DIM" "$C_RESET"
+    fi
+    if [ "$dirty" -eq 1 ]; then
+      printf '  %-24s %s   %-24s%s %s%s%s %s\n' "" "$C_DIRTY" "+ uncommitted here" "$C_RESET" "$C_DIRTY" "$I_COMMIT" "$C_RESET" "commit first"
     fi
   done
 }
