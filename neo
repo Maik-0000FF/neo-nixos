@@ -22,6 +22,7 @@
 #   neo update    Read-only status of all repos
 #   neo commit    Commit uncommitted changes with a generated message (host + date + time)
 #   neo upgrade   Pull from the remote, resolve divergence by rebase, then run the apply command
+#                 (only when the build repos actually changed, see BUILD_REPOS in the config)
 #   neo push      Push local commits to the remote
 #   neo outdated  Read-only: check pinned sources (BUMP_CMDS) for newer versions
 #   neo bump      Update pinned sources (e.g. an AppImage url+hash)
@@ -34,8 +35,14 @@ set -uo pipefail   # no errexit: a single failing repo must not abort the run
 
 CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/neo/config"
 
+# Where neo records, per build repo, the working state it last applied. The rebuild decision
+# hangs on this (current state != last-applied), not on the git sync direction: a local
+# commit that is already pushed is in sync but not yet applied to the running system.
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/neo"
+
 REPOS=()
 REBUILD_CMD=()
+BUILD_REPOS=()   # subset of REPOS whose change requires REBUILD_CMD (empty = always offer)
 FLAKE_DIR=""
 FLAKE_RELOCK_INPUT=""
 BUMP_CMDS=()   # commands that refresh pinned sources (see neo bump / neo outdated)
@@ -50,6 +57,20 @@ if [ "${#REPOS[@]}" -eq 0 ]; then
   echo "     Copy config.example to '$CONFIG' and set REPOS." >&2
   exit 1
 fi
+
+# Color only when stdout is a terminal and NO_COLOR is unset (so pipes/logs/redirects stay
+# clean). Pass color codes as printf ARGUMENTS, never inside the format string (this keeps
+# SC2059 quiet). Direction/action markers are plain ASCII, so no special font is needed:
+#   I_IN  (cyan)    -> pull from remote        -> neo upgrade
+#   I_OUT (green)   <- push from this machine  -> neo push
+#   I_DIV (magenta) <> diverged (rebase)       I_COMMIT (yellow) * uncommitted
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+  C_RESET=$'\033[0m'; C_DIM=$'\033[2m'
+  C_IN=$'\033[36m'; C_OUT=$'\033[32m'; C_DIV=$'\033[35m'; C_DIRTY=$'\033[33m'; C_ERR=$'\033[31m'
+else
+  C_RESET=''; C_DIM=''; C_IN=''; C_OUT=''; C_DIV=''; C_DIRTY=''; C_ERR=''
+fi
+I_IN='->'; I_OUT='<-'; I_DIV='<>'; I_PULL='->'; I_PUSH='->'; I_COMMIT='*'
 
 INCOMING=()    # repos with commits on the remote you don't have (pull, clean fast-forward)
 OUTGOING=()    # repos with local commits not on the remote (push)
@@ -114,34 +135,45 @@ scan() {
   DIVERGED=()
   DIRTY=()
   echo "== Status of all repos =="
+  printf '  Legend:  %s%s%s  pull from remote (neo upgrade)\n' "$C_IN" "$I_IN" "$C_RESET"
+  printf '           %s%s%s  push from this machine (neo push)\n' "$C_OUT" "$I_OUT" "$C_RESET"
+  printf '           %s%s%s  diverged, both sides have commits (rebase)\n' "$C_DIV" "$I_DIV" "$C_RESET"
+  printf '           %s%s%s   uncommitted changes here (neo commit)\n' "$C_DIRTY" "$I_COMMIT" "$C_RESET"
+  echo
+  # Columns: name | direction arrow | state | -> action. The arrow shows at a glance where
+  # it comes from; the action says what to do. Color codes always as printf %s arguments
+  # (keep the format string literal, else shellcheck SC2059 complains).
   local repo name behind ahead dirty output
   for repo in "${REPOS[@]}"; do
     name="$(short "$repo")"
     if [ ! -d "$repo/.git" ]; then
-      printf '  %-24s skipped (not a git repo)\n' "$name"; continue
+      printf '  %-24s %sskipped (not a git repo)%s\n' "$name" "$C_DIM" "$C_RESET"; continue
     fi
     if ! output="$(LC_ALL=C git -C "$repo" fetch 2>&1)"; then
-      printf '  %-24s ! fetch failed\n' "$name"
+      printf '  %-24s %s! fetch failed%s\n' "$name" "$C_ERR" "$C_RESET"
       explain fetch "$repo" "$output"; continue
     fi
     if ! git -C "$repo" rev-parse --abbrev-ref '@{u}' >/dev/null 2>&1; then
-      printf '  %-24s ! no upstream set\n' "$name"; continue
+      printf '  %-24s %s! no upstream set%s\n' "$name" "$C_ERR" "$C_RESET"; continue
     fi
     behind="$(git -C "$repo" rev-list --count 'HEAD..@{u}' 2>/dev/null || echo 0)"
     ahead="$(git -C "$repo" rev-list --count '@{u}..HEAD' 2>/dev/null || echo 0)"
-    dirty=""
+    dirty=0
     if [ -n "$(git -C "$repo" status --porcelain 2>/dev/null)" ]; then
-      dirty="  (uncommitted changes)"; DIRTY+=("$repo")
+      dirty=1; DIRTY+=("$repo")
     fi
     if [ "$behind" -gt 0 ] && [ "$ahead" -gt 0 ]; then
-      printf '  %-24s diverged: %s from remote / %s local%s\n' "$name" "$behind" "$ahead" "$dirty"
+      printf '  %-24s %s%s %-24s%s %s%s%s %s\n' "$name" "$C_DIV" "$I_DIV" "$behind from remote / $ahead local" "$C_RESET" "$C_DIV" "$I_PULL" "$C_RESET" "neo upgrade (offers rebase)"
       DIVERGED+=("$repo")
     elif [ "$behind" -gt 0 ]; then
-      printf '  %-24s %s update(s) from remote%s\n' "$name" "$behind" "$dirty"; INCOMING+=("$repo")
+      printf '  %-24s %s%s %-24s%s %s%s%s %s\n' "$name" "$C_IN" "$I_IN" "$behind from remote" "$C_RESET" "$C_IN" "$I_PULL" "$C_RESET" "neo upgrade"; INCOMING+=("$repo")
     elif [ "$ahead" -gt 0 ]; then
-      printf '  %-24s %s local commit(s)%s\n' "$name" "$ahead" "$dirty"; OUTGOING+=("$repo")
+      printf '  %-24s %s%s %-24s%s %s%s%s %s\n' "$name" "$C_OUT" "$I_OUT" "$ahead from this machine" "$C_RESET" "$C_OUT" "$I_PUSH" "$C_RESET" "neo push"; OUTGOING+=("$repo")
     else
-      printf '  %-24s up to date%s\n' "$name" "$dirty"
+      printf '  %-24s %s  up to date%s\n' "$name" "$C_DIM" "$C_RESET"
+    fi
+    if [ "$dirty" -eq 1 ]; then
+      printf '  %-24s %s   %-24s%s %s%s%s %s\n' "" "$C_DIRTY" "+ uncommitted here" "$C_RESET" "$C_DIRTY" "$I_COMMIT" "$C_RESET" "commit first"
     fi
   done
 }
@@ -233,9 +265,66 @@ cmd_commit() {
   [ "$any" -eq 0 ] && echo "  (nothing uncommitted)"
 }
 
+# Whether the apply step (REBUILD_CMD) is needed hangs NOT on the git sync direction but on
+# whether the running system is already built from the build repo's current state. Without
+# this, a locally committed (and maybe already pushed) change would never count as "new".
+# Marker name: readable basename plus a hash of the FULL path, so two build repos that share
+# a leaf name (e.g. ~/work/config and ~/personal/config) never collide on one marker file.
+marker_file() { printf '%s/built-%s-%s' "$STATE_DIR" "$(basename "$1")" "$(printf '%s' "$1" | sha1sum | cut -c1-16)"; }
+head_rev()    { git -C "$1" rev-parse HEAD 2>/dev/null || true; }       # HEAD now
+
+# Identity of the working state an apply would build: HEAD plus a content hash of the
+# uncommitted changes. REBUILD_CMD with --impure builds the working tree, so the dirt is
+# part of what gets built. Recording this (not just HEAD) means a build repo that is dirty
+# but UNCHANGED since the last apply (e.g. a relocked flake.lock awaiting commit) no longer
+# re-triggers, while any real change to commits or to the working tree still does.
+# The dirt hash covers tracked changes and the NAMES of untracked files, not the content of
+# untracked files. That matches git+file/flake semantics (Nix excludes untracked files from
+# the source); a non-flake REBUILD_CMD that reads untracked files would miss a content-only
+# edit to one of them.
+work_state() {
+  local head dirt
+  head="$(head_rev "$1")"
+  dirt="$( { git -C "$1" status --porcelain 2>/dev/null; git -C "$1" diff HEAD 2>/dev/null; } | sha1sum | cut -c1-16)"
+  printf '%s-%s' "$head" "$dirt"
+}
+built_state()  { local f; f="$(marker_file "$1")"; if [ -f "$f" ]; then cat "$f"; fi; }  # last built (empty = never)
+built_commit() { local s; s="$(built_state "$1")"; printf '%s' "${s%-*}"; }              # commit part of it
+
+# Fill REBUILD_REPOS with build repos whose current working state is not the one last built.
+# 0 = apply needed.
+REBUILD_REPOS=()
+rebuild_needed() {
+  REBUILD_REPOS=()
+  local repo
+  for repo in "${BUILD_REPOS[@]}"; do
+    [ -d "$repo/.git" ] || continue
+    [ "$(work_state "$repo")" != "$(built_state "$repo")" ] && REBUILD_REPOS+=("$repo")
+  done
+  [ "${#REBUILD_REPOS[@]}" -gt 0 ]
+}
+
+# After a successful apply, record the working state that was just built for every build repo.
+rebuild_marker_write() {
+  mkdir -p "$STATE_DIR"
+  local repo
+  for repo in "${BUILD_REPOS[@]}"; do
+    [ -d "$repo/.git" ] || continue
+    work_state "$repo" > "$(marker_file "$repo")"
+  done
+}
+
+# Re-lock a local flake input (e.g. a git+file dotfiles input) to the freshly pulled state,
+# else the build uses the old pinned revision instead of the current one. No-op if unset.
+relock_flake() {
+  if [ -n "$FLAKE_DIR" ] && [ -n "$FLAKE_RELOCK_INPUT" ]; then
+    ( cd "$FLAKE_DIR" && nix flake update "$FLAKE_RELOCK_INPUT" )
+  fi
+}
+
 cmd_upgrade() {
   scan
-  local repo output
+  local repo output since dirty
   if [ "${#INCOMING[@]}" -gt 0 ]; then
     echo
     echo "-- Updates from remote --"
@@ -262,18 +351,48 @@ cmd_upgrade() {
 
   offer_rebase
 
-  if [ "${#REBUILD_CMD[@]}" -gt 0 ]; then
+  [ "${#REBUILD_CMD[@]}" -eq 0 ] && return
+
+  # No build repos to track: offer the apply unconditionally (as before).
+  if [ "${#BUILD_REPOS[@]}" -eq 0 ]; then
     echo
     if ask "Apply now?  (${REBUILD_CMD[*]})"; then
-      if [ -n "$FLAKE_DIR" ] && [ -n "$FLAKE_RELOCK_INPUT" ]; then
-        # Re-lock a local flake input (e.g. a git+file dotfiles input) to the freshly
-        # pulled state, else the build uses the old pinned revision.
-        ( cd "$FLAKE_DIR" && nix flake update "$FLAKE_RELOCK_INPUT" )
-      fi
+      relock_flake
       "${REBUILD_CMD[@]}"
     else
       echo "apply skipped."
     fi
+    return
+  fi
+
+  echo
+  if ! rebuild_needed; then
+    echo "System already built from the build repos' current state. No apply needed."
+    return
+  fi
+  echo "-- Apply needed: the running system is not at the build repos' current state --"
+  for repo in "${REBUILD_REPOS[@]}"; do
+    since="$(built_commit "$repo")"
+    dirty=""; [ -n "$(git -C "$repo" status --porcelain 2>/dev/null)" ] && dirty=1
+    if [ -z "$since" ]; then
+      echo "  $(short "$repo"): never built by neo yet${dirty:+ (+ uncommitted)}"
+    elif [ "$(head_rev "$repo")" != "$since" ]; then
+      echo "  $(short "$repo"): new commits since the last build${dirty:+ + uncommitted}:"
+      git -C "$repo" log --oneline --no-decorate "$since..HEAD" 2>/dev/null | sed 's/^/    /'
+    else
+      echo "  $(short "$repo"): uncommitted changes (apply builds the working tree)"
+    fi
+  done
+  if ask "Apply now?  (${REBUILD_CMD[*]})"; then
+    relock_flake
+    if "${REBUILD_CMD[@]}"; then
+      rebuild_marker_write
+      echo "apply ok, state recorded."
+    else
+      echo "apply failed - state NOT recorded, will be offered again next neo upgrade."
+    fi
+  else
+    echo "apply skipped."
   fi
 }
 
@@ -383,7 +502,7 @@ case "${1:-help}" in
 neo - NixOS Equalize Operations: keep your repos in sync with a central git remote.
   neo update    Read-only status of all repos
   neo commit    Commit uncommitted changes (generated message: host + date + time)
-  neo upgrade   Pull from the remote, resolve divergence by rebase, then apply (rebuild)
+  neo upgrade   Pull from the remote, resolve divergence by rebase, then apply (rebuild) when needed
   neo push      Push local commits to the remote
   neo outdated  Read-only: check pinned sources for newer versions
   neo bump      Update pinned sources (e.g. an AppImage url+hash)
