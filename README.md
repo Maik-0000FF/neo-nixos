@@ -19,7 +19,7 @@ SSH alias, keys, and wiring your repos to it.
 | --- | --- |
 | `neo update` | Read-only status of all repos (behind / ahead / diverged / uncommitted). |
 | `neo commit` | Commit uncommitted changes with a generated message (`host date time`). |
-| `neo upgrade` | Pull from the remote, resolve divergence by rebase, then run your apply command. |
+| `neo upgrade` | Pull from the remote, resolve divergence by rebase, then run your apply command (only when the build repos actually changed). |
 | `neo push` | Push local commits to the remote. |
 | `neo outdated` | Read-only: check pinned sources for newer versions. |
 | `neo bump` | Update pinned sources (e.g. an AppImage url+hash). |
@@ -97,8 +97,15 @@ Set at least `REPOS`; see [Configuration](#configuration) for every option. Then
 
 - `REPOS`: array of repo paths to sync. Each must use your central remote as `origin`.
 - `REBUILD_CMD`: array; command run by `neo upgrade` to apply changes (empty = skip).
+- `BUILD_REPOS`: optional; subset of `REPOS` whose change makes `neo upgrade` offer
+  `REBUILD_CMD`. neo records, per build repo, the working state it last applied, so the apply
+  is offered only when that repo's commits or working tree changed since then (handy when
+  `REBUILD_CMD` builds the working tree, e.g. `nixos-rebuild --impure`). This catches a
+  change that is committed and pushed but not yet applied here. Empty = always offer.
 - `FLAKE_DIR` / `FLAKE_RELOCK_INPUT`: optional; re-lock a local flake input before the
-  rebuild (handy when a repo is consumed as a `git+file` flake input, e.g. dotfiles).
+  rebuild (handy when a repo is consumed as a `git+file` flake input, e.g. dotfiles). When
+  the input moved this rewrites `FLAKE_DIR/flake.lock`; neo tracks the built working state so
+  this does not cause repeated apply offers, but still commit the lock bump (`neo commit`).
 - `BUMP_CMDS`: optional; updater commands for pinned sources (see below).
 
 ## Pinned sources

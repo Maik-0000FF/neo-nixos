@@ -15,10 +15,26 @@ REPOS=(
 # Example for a NixOS flake (the hostname selects the configuration automatically):
 REBUILD_CMD=(sudo nixos-rebuild switch --flake "$HOME/.config/nixos" --impure)
 
+# Optional: repos whose state decides whether 'neo upgrade' offers REBUILD_CMD. neo records,
+# per build repo, the working state it last applied (under ${XDG_STATE_HOME:-~/.local/state}/neo)
+# and offers the apply only when a build repo's commits OR working tree changed since then
+# (REBUILD_CMD with --impure builds the working tree, e.g. nixos-rebuild --impure). This
+# catches a change that is committed/pushed but not yet applied here. Usually a subset of
+# REPOS: the ones that actually feed the build. Leave empty () to always offer the apply
+# step (no tracking, the old behavior).
+BUILD_REPOS=(
+  "$HOME/.config/nixos"
+  "$HOME/dotfiles"
+)
+
 # Optional: re-lock a local flake input before the rebuild. Useful when one of your
 # repos is consumed as a local 'git+file' flake input (e.g. dotfiles), so the build
 # picks up the freshly pulled state instead of an old pinned revision.
 # Leave both empty to skip.
+# Note: when the input moved, the re-lock rewrites FLAKE_DIR/flake.lock, leaving FLAKE_DIR
+# dirty. neo tracks the built working state, so this alone does not cause repeated apply
+# offers; still commit the lock bump ('neo commit', it is a real dependency update) so other
+# machines pick it up.
 FLAKE_DIR="$HOME/.config/nixos"
 FLAKE_RELOCK_INPUT="dotfiles"
 
