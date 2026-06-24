@@ -62,12 +62,14 @@ if [ "${#REPOS[@]}" -eq 0 ]; then
 fi
 
 # A guard that silently never fires is the worst failure mode for a safety feature, so warn
-# loudly when PUSH_GUARD_REPO is set but does not byte-for-byte match a REPOS entry: the push
-# guard compares paths verbatim, so a trailing slash, ~ vs $HOME, or a symlinked path would
-# otherwise make it quietly do nothing. (The match below mirrors the one in cmd_push.)
+# loudly about either way it can be misconfigured (both are required by cmd_push): the repo not
+# matching a REPOS entry byte-for-byte (the guard compares paths verbatim, so a trailing slash,
+# ~ vs $HOME, or a symlinked path would make it do nothing), or an empty guard command.
 if [ -n "$PUSH_GUARD_REPO" ]; then
   case " ${REPOS[*]} " in
-    *" $PUSH_GUARD_REPO "*) ;;
+    *" $PUSH_GUARD_REPO "*)
+      [ "${#PUSH_GUARD_CMD[@]}" -eq 0 ] && echo "neo: warning: PUSH_GUARD_REPO is set but PUSH_GUARD_CMD is empty -> the push guard will never fire. Set PUSH_GUARD_CMD or clear PUSH_GUARD_REPO." >&2
+      ;;
     *) echo "neo: warning: PUSH_GUARD_REPO ('$PUSH_GUARD_REPO') is not one of REPOS verbatim -> the push guard will never fire. Make it match a REPOS entry exactly." >&2 ;;
   esac
 fi
