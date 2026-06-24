@@ -61,6 +61,17 @@ if [ "${#REPOS[@]}" -eq 0 ]; then
   exit 1
 fi
 
+# A guard that silently never fires is the worst failure mode for a safety feature, so warn
+# loudly when PUSH_GUARD_REPO is set but does not byte-for-byte match a REPOS entry: the push
+# guard compares paths verbatim, so a trailing slash, ~ vs $HOME, or a symlinked path would
+# otherwise make it quietly do nothing. (The match below mirrors the one in cmd_push.)
+if [ -n "$PUSH_GUARD_REPO" ]; then
+  case " ${REPOS[*]} " in
+    *" $PUSH_GUARD_REPO "*) ;;
+    *) echo "neo: warning: PUSH_GUARD_REPO ('$PUSH_GUARD_REPO') is not one of REPOS verbatim -> the push guard will never fire. Make it match a REPOS entry exactly." >&2 ;;
+  esac
+fi
+
 # Color only when stdout is a terminal and NO_COLOR is unset (so pipes/logs/redirects stay
 # clean). Pass color codes as printf ARGUMENTS, never inside the format string (this keeps
 # SC2059 quiet). Direction/action markers are plain ASCII, so no special font is needed:
@@ -233,14 +244,19 @@ cmd_update() {
   [ "${#OUTGOING[@]}" -gt 0 ] && { echo "To push local commits:       neo push"; sync_clean=0; }
   [ "${#DIVERGED[@]}" -gt 0 ] && { echo "Diverged (rebase needed):    neo upgrade or neo push offer it"; sync_clean=0; }
 
-  # Build axis: running system <-> the build repos' state. Only a hint here; the build
-  # itself happens in neo upgrade (update = look, upgrade = act). Shown only when an apply
-  # is configured (REBUILD_CMD) and tracked (BUILD_REPOS); otherwise there is nothing precise
-  # to report (an empty BUILD_REPOS means upgrade always offers the apply anyway).
+  # Build axis: running system <-> the build repos' state. Only a hint here; the build itself
+  # happens in neo upgrade (update = look, upgrade = act). With BUILD_REPOS set we report the
+  # precise state; with REBUILD_CMD set but BUILD_REPOS empty the apply is untracked and neo
+  # upgrade offers it unconditionally, so update says that rather than falsely claim "in sync".
   local build_clean=1
-  if [ "${#REBUILD_CMD[@]}" -gt 0 ] && [ "${#BUILD_REPOS[@]}" -gt 0 ] && rebuild_needed; then
-    build_clean=0
-    echo "Running system not at the build repos' state -> build with:  neo upgrade"
+  if [ "${#REBUILD_CMD[@]}" -gt 0 ]; then
+    if [ "${#BUILD_REPOS[@]}" -eq 0 ]; then
+      build_clean=0
+      echo "Apply not tracked (BUILD_REPOS empty) -> neo upgrade always offers it"
+    elif rebuild_needed; then
+      build_clean=0
+      echo "Running system not at the build repos' state -> build with:  neo upgrade"
+    fi
   fi
 
   [ "$sync_clean" -eq 1 ] && [ "$build_clean" -eq 1 ] && echo "== all in sync, nothing to do =="

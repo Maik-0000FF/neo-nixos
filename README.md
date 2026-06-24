@@ -115,7 +115,8 @@ Set at least `REPOS`; see [Configuration](#configuration) for every option. Then
   `neo push` pushes `PUSH_GUARD_REPO`, it runs `PUSH_GUARD_CMD`; on failure it asks whether to
   push that repo anyway and pushes the others regardless. Use it where breakage would spread to
   every machine: a dry build (e.g. `nixos-rebuild dry-build`, no sudo) catches a broken config
-  before it reaches the remote. Empty `PUSH_GUARD_REPO` = no guard.
+  before it reaches the remote. `PUSH_GUARD_REPO` must equal a `REPOS` entry verbatim (neo warns
+  at startup otherwise). Empty `PUSH_GUARD_REPO` = no guard.
 - `BUMP_CMDS`: optional; updater commands for pinned sources (see below).
 
 ## Pinned sources

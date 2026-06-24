@@ -43,7 +43,8 @@ FLAKE_RELOCK_INPUT="dotfiles"
 # repos regardless. Use it for a repo whose breakage would spread to every machine: a dry build
 # (evaluate/build without activating, no sudo) catches a broken config before it reaches the
 # remote. Only meaningful where the content is actually built - e.g. your system flake, not a
-# live-edit dotfiles repo. Leave PUSH_GUARD_REPO empty to skip.
+# live-edit dotfiles repo. PUSH_GUARD_REPO must equal one of REPOS verbatim (same string), or
+# the guard silently never fires; neo warns at startup if it does not match. Empty = skip.
 PUSH_GUARD_REPO="$HOME/.config/nixos"
 PUSH_GUARD_CMD=(nixos-rebuild dry-build --flake "$HOME/.config/nixos" --impure)
 
