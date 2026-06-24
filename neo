@@ -24,6 +24,7 @@
 #   neo upgrade   Pull from the remote, resolve divergence by rebase, then run the apply command
 #                 (only when the build repos actually changed, see BUILD_REPOS in the config)
 #   neo push      Push local commits to the remote
+#   neo reset     Hard-reset repo(s) to the remote state (discards local; does not build)
 #   neo outdated  Read-only: check pinned sources (BUMP_CMDS) for newer versions
 #   neo bump      Update pinned sources (e.g. an AppImage url+hash)
 #   neo help      This help
@@ -45,6 +46,8 @@ REBUILD_CMD=()
 BUILD_REPOS=()   # subset of REPOS whose change requires REBUILD_CMD (empty = always offer)
 FLAKE_DIR=""
 FLAKE_RELOCK_INPUT=""
+PUSH_GUARD_REPO=""   # repo that must pass PUSH_GUARD_CMD before it is pushed (empty = no guard)
+PUSH_GUARD_CMD=()    # guard command, e.g. a dry build that evaluates without activating
 BUMP_CMDS=()   # commands that refresh pinned sources (see neo bump / neo outdated)
 
 if [ -f "$CONFIG" ]; then
@@ -56,6 +59,19 @@ if [ "${#REPOS[@]}" -eq 0 ]; then
   echo "neo: no repositories configured." >&2
   echo "     Copy config.example to '$CONFIG' and set REPOS." >&2
   exit 1
+fi
+
+# A guard that silently never fires is the worst failure mode for a safety feature, so warn
+# loudly about either way it can be misconfigured (both are required by cmd_push): the repo not
+# matching a REPOS entry byte-for-byte (the guard compares paths verbatim, so a trailing slash,
+# ~ vs $HOME, or a symlinked path would make it do nothing), or an empty guard command.
+if [ -n "$PUSH_GUARD_REPO" ]; then
+  case " ${REPOS[*]} " in
+    *" $PUSH_GUARD_REPO "*)
+      [ "${#PUSH_GUARD_CMD[@]}" -eq 0 ] && echo "neo: warning: PUSH_GUARD_REPO is set but PUSH_GUARD_CMD is empty -> the push guard will never fire. Set PUSH_GUARD_CMD or clear PUSH_GUARD_REPO." >&2
+      ;;
+    *) echo "neo: warning: PUSH_GUARD_REPO ('$PUSH_GUARD_REPO') is not one of REPOS verbatim -> the push guard will never fire. Make it match a REPOS entry exactly." >&2 ;;
+  esac
 fi
 
 # Color only when stdout is a terminal and NO_COLOR is unset (so pipes/logs/redirects stay
@@ -223,14 +239,29 @@ offer_rebase() {
 cmd_update() {
   scan
   echo
-  if [ "${#INCOMING[@]}" -eq 0 ] && [ "${#OUTGOING[@]}" -eq 0 ] && [ "${#DIVERGED[@]}" -eq 0 ] && [ "${#DIRTY[@]}" -eq 0 ]; then
-    echo "== all in sync, nothing to do =="
-  else
-    [ "${#DIRTY[@]}" -gt 0 ]    && echo "Uncommitted -> commit with:  neo commit"
-    [ "${#INCOMING[@]}" -gt 0 ] && echo "To pull from remote:         neo upgrade"
-    [ "${#OUTGOING[@]}" -gt 0 ] && echo "To push local commits:       neo push"
-    [ "${#DIVERGED[@]}" -gt 0 ] && echo "Diverged (rebase needed):    neo upgrade or neo push offer it"
+  # Sync axis: local repos <-> remote.
+  local sync_clean=1
+  [ "${#DIRTY[@]}" -gt 0 ]    && { echo "Uncommitted -> commit with:  neo commit"; sync_clean=0; }
+  [ "${#INCOMING[@]}" -gt 0 ] && { echo "To pull from remote:         neo upgrade"; sync_clean=0; }
+  [ "${#OUTGOING[@]}" -gt 0 ] && { echo "To push local commits:       neo push"; sync_clean=0; }
+  [ "${#DIVERGED[@]}" -gt 0 ] && { echo "Diverged (rebase needed):    neo upgrade or neo push offer it"; sync_clean=0; }
+
+  # Build axis: running system <-> the build repos' state. Only a hint here; the build itself
+  # happens in neo upgrade (update = look, upgrade = act). With BUILD_REPOS set we report the
+  # precise state; with REBUILD_CMD set but BUILD_REPOS empty the apply is untracked and neo
+  # upgrade offers it unconditionally, so update says that rather than falsely claim "in sync".
+  local build_clean=1
+  if [ "${#REBUILD_CMD[@]}" -gt 0 ]; then
+    if [ "${#BUILD_REPOS[@]}" -eq 0 ]; then
+      build_clean=0
+      echo "Apply not tracked (BUILD_REPOS empty) -> neo upgrade always offers it"
+    elif rebuild_needed; then
+      build_clean=0
+      echo "Running system not at the build repos' state -> build with:  neo upgrade"
+    fi
   fi
+
+  [ "$sync_clean" -eq 1 ] && [ "$build_clean" -eq 1 ] && echo "== all in sync, nothing to do =="
 }
 
 # Commit each repo's uncommitted changes with a generated message (host + date + time).
@@ -399,6 +430,7 @@ cmd_upgrade() {
 cmd_push() {
   scan
   local repo output
+  local -a push_set filtered
   offer_rebase
   if [ "${#DIRTY[@]}" -gt 0 ]; then
     echo
@@ -415,14 +447,52 @@ cmd_push() {
     fi
     return
   fi
+
+  # Pre-push guard: before pushing PUSH_GUARD_REPO, run PUSH_GUARD_CMD (e.g. a dry build that
+  # evaluates the config without activating it). This catches a broken state before it reaches
+  # the remote and, from there, every machine. On failure: ask whether to push that repo anyway
+  # and push the others regardless. No-op when no guard is set or that repo is not in this push.
+  push_set=("${OUTGOING[@]}")
+  if [ -n "$PUSH_GUARD_REPO" ] && [ "${#PUSH_GUARD_CMD[@]}" -gt 0 ]; then
+    case " ${OUTGOING[*]} " in
+      *" $PUSH_GUARD_REPO "*)
+        echo
+        printf '  -> guard %s (%s) ... ' "$(short "$PUSH_GUARD_REPO")" "${PUSH_GUARD_CMD[*]}"
+        if output="$(LC_ALL=C "${PUSH_GUARD_CMD[@]}" 2>&1)"; then
+          echo "ok"
+        else
+          echo "! FAILED"
+          printf '%s\n' "$output" | sed 's/^/      | /'
+          echo "  $(short "$PUSH_GUARD_REPO") does not pass the guard -> pushing it would spread a broken state."
+          if ask "  Push $(short "$PUSH_GUARD_REPO") anyway (the remote and every machine get it)?"; then
+            echo "  override: it will be pushed."
+          else
+            filtered=()
+            for repo in "${push_set[@]}"; do
+              [ "$repo" = "$PUSH_GUARD_REPO" ] || filtered+=("$repo")
+            done
+            push_set=("${filtered[@]}")
+            echo "  skipped $(short "$PUSH_GUARD_REPO"); the other repos will be pushed."
+          fi
+        fi
+        ;;
+    esac
+  fi
+
+  if [ "${#push_set[@]}" -eq 0 ]; then
+    echo
+    echo "Nothing to push (held back by the guard)."
+    return
+  fi
+
   echo
   echo "-- Local commits not yet on the remote --"
-  for repo in "${OUTGOING[@]}"; do
+  for repo in "${push_set[@]}"; do
     echo "  $(short "$repo"):"
     git -C "$repo" log --oneline --no-decorate '@{u}..HEAD' | sed 's/^/    /'
   done
   if ask "Push to the remote?"; then
-    for repo in "${OUTGOING[@]}"; do
+    for repo in "${push_set[@]}"; do
       printf '  -> push %s ... ' "$(short "$repo")"
       if output="$(LC_ALL=C git -C "$repo" push 2>&1)"; then
         echo "ok"
@@ -432,6 +502,113 @@ cmd_push() {
     done
   else
     echo "  skipped."
+  fi
+}
+
+# Hard-reset one or all repos to the remote state (the remote wins): discards local commits,
+# tracked changes AND untracked files. For when you broke something locally and want a clean
+# return to the remote without 'neo update' nagging. Shows, per repo, what would be lost and
+# asks. Deliberately does NOT build (that is neo upgrade) - it only cleans the sync axis.
+# Optional argument: a repo basename (e.g. 'dotfiles') -> only that repo; 'all' -> every repo.
+cmd_reset() {
+  local target="${1:-}" repo name local_n dirty dryrun output hit=0 build_affected=0
+  local -a targets=()
+
+  # No argument: do nothing (destructive -> 'all' must be spelled out, never assumed).
+  if [ -z "$target" ]; then
+    echo "Name a repo or 'all'. Known:" >&2
+    for repo in "${REPOS[@]}"; do echo "  $(basename "$repo")" >&2; done
+    echo "  all   (every repo above)" >&2
+    exit 1
+  fi
+
+  if [ "$target" = "all" ]; then
+    targets=("${REPOS[@]}")
+  else
+    # Exact basename match first (so an exact name wins over a longer sibling that merely
+    # contains it), then substring; several matches -> ambiguous, stop rather than guess.
+    for repo in "${REPOS[@]}"; do
+      [ "$(basename "$repo")" = "$target" ] && { targets=("$repo"); break; }
+    done
+    if [ "${#targets[@]}" -eq 0 ]; then
+      for repo in "${REPOS[@]}"; do
+        case "$(basename "$repo")" in *"$target"*) targets+=("$repo") ;; esac
+      done
+    fi
+    if [ "${#targets[@]}" -eq 0 ]; then
+      echo "No repo matches '$target'. Known:" >&2
+      for repo in "${REPOS[@]}"; do echo "  $(basename "$repo")" >&2; done
+      echo "  all" >&2
+      exit 1
+    fi
+    if [ "${#targets[@]}" -gt 1 ]; then
+      echo "'$target' is ambiguous, matches:" >&2
+      for repo in "${targets[@]}"; do echo "  $(basename "$repo")" >&2; done
+      echo "Be more specific (or use 'all')." >&2
+      exit 1
+    fi
+  fi
+
+  echo "== Reset to the remote state (the remote wins) =="
+  echo "  Discards local commits, tracked changes AND untracked files. Does NOT build."
+  echo
+  for repo in "${targets[@]}"; do
+    name="$(short "$repo")"
+    if [ ! -d "$repo/.git" ]; then
+      printf '  %-24s %sskipped (not a git repo)%s\n' "$name" "$C_DIM" "$C_RESET"; continue
+    fi
+    if ! output="$(LC_ALL=C git -C "$repo" fetch 2>&1)"; then
+      printf '  %-24s %s! fetch failed%s\n' "$name" "$C_ERR" "$C_RESET"
+      explain fetch "$repo" "$output"; continue
+    fi
+    if ! git -C "$repo" rev-parse --abbrev-ref '@{u}' >/dev/null 2>&1; then
+      printf '  %-24s %s! no upstream set%s\n' "$name" "$C_ERR" "$C_RESET"; continue
+    fi
+    local_n="$(git -C "$repo" rev-list --count '@{u}..HEAD' 2>/dev/null || echo 0)"
+    dirty="$(git -C "$repo" status --porcelain 2>/dev/null)"
+    dryrun="$(git -C "$repo" clean -fdn 2>/dev/null)"
+    if [ "$local_n" -eq 0 ] && [ -z "$dirty" ]; then
+      printf '  %-24s %salready at the remote state%s\n' "$name" "$C_DIM" "$C_RESET"; continue
+    fi
+    hit=1
+    echo "  $name:"
+    if [ "$local_n" -gt 0 ]; then
+      echo "    local commits that will be LOST ($local_n):"
+      git -C "$repo" log --oneline --no-decorate '@{u}..HEAD' | sed 's/^/      /'
+    fi
+    if [ -n "$dirty" ]; then
+      echo "    changes that will be LOST:"
+      printf '%s\n' "$dirty" | sed 's/^/      /'
+    fi
+    if [ -n "$dryrun" ]; then
+      echo "    untracked files that will be DELETED:"
+      printf '%s\n' "$dryrun" | sed 's/^/      /'
+    fi
+    if ! ask "  Hard-reset $name to the remote state?"; then
+      echo "    skipped."; continue
+    fi
+    if ! output="$(LC_ALL=C git -C "$repo" reset --hard '@{u}' 2>&1)"; then
+      printf '    %s! reset failed%s\n' "$C_ERR" "$C_RESET"
+      printf '%s\n' "$output" | sed 's/^/      | /'
+      continue
+    fi
+    if ! output="$(LC_ALL=C git -C "$repo" clean -fd 2>&1)"; then
+      printf '    %s! clean failed%s\n' "$C_ERR" "$C_RESET"
+      printf '%s\n' "$output" | sed 's/^/      | /'
+      continue
+    fi
+    echo "    reset to $(git -C "$repo" rev-parse --short HEAD)"
+    case " ${BUILD_REPOS[*]} " in *" $repo "*) build_affected=1 ;; esac
+  done
+
+  if [ "$hit" -eq 0 ]; then
+    echo "  (nothing to reset, everything already at the remote state)"
+    return
+  fi
+  if [ "$build_affected" -eq 1 ] && [ "${#REBUILD_CMD[@]}" -gt 0 ]; then
+    echo
+    echo "A build repo was reset. The running system still builds on the old state ->"
+    echo "to catch up (a separate step):  neo upgrade"
   fi
 }
 
@@ -495,6 +672,7 @@ case "${1:-help}" in
   commit)        cmd_commit ;;
   upgrade)       cmd_upgrade ;;
   push)          cmd_push ;;
+  reset)         cmd_reset "${2:-}" ;;
   bump)          cmd_bump ;;
   outdated)      cmd_outdated ;;
   help|-h|--help)
@@ -504,6 +682,7 @@ neo - NixOS Equalize Operations: keep your repos in sync with a central git remo
   neo commit    Commit uncommitted changes (generated message: host + date + time)
   neo upgrade   Pull from the remote, resolve divergence by rebase, then apply (rebuild) when needed
   neo push      Push local commits to the remote
+  neo reset <repo>|all   Hard-reset repo(s) to the remote state (discards local, does not build)
   neo outdated  Read-only: check pinned sources for newer versions
   neo bump      Update pinned sources (e.g. an AppImage url+hash)
   neo help      This help
