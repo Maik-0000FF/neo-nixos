@@ -38,6 +38,15 @@ BUILD_REPOS=(
 FLAKE_DIR="$HOME/.config/nixos"
 FLAKE_RELOCK_INPUT="dotfiles"
 
+# Optional: a pre-push guard for one repo. Before 'neo push' pushes PUSH_GUARD_REPO, it runs
+# PUSH_GUARD_CMD; if that fails, neo asks whether to push that repo anyway and pushes the other
+# repos regardless. Use it for a repo whose breakage would spread to every machine: a dry build
+# (evaluate/build without activating, no sudo) catches a broken config before it reaches the
+# remote. Only meaningful where the content is actually built - e.g. your system flake, not a
+# live-edit dotfiles repo. Leave PUSH_GUARD_REPO empty to skip.
+PUSH_GUARD_REPO="$HOME/.config/nixos"
+PUSH_GUARD_CMD=(nixos-rebuild dry-build --flake "$HOME/.config/nixos" --impure)
+
 # Optional: commands that refresh pinned sources (e.g. an AppImage url+hash in a pkgs
 # file). 'neo bump' runs them to write the new pin; 'neo outdated' runs each with --check
 # to report only (no write). Each command must support that --check flag.

@@ -21,6 +21,7 @@ SSH alias, keys, and wiring your repos to it.
 | `neo commit` | Commit uncommitted changes with a generated message (`host date time`). |
 | `neo upgrade` | Pull from the remote, resolve divergence by rebase, then run your apply command (only when the build repos actually changed). |
 | `neo push` | Push local commits to the remote. |
+| `neo reset <repo>\|all` | Hard-reset repo(s) to the remote state (discards local commits, changes and untracked files; shows what would be lost first). Does not build. |
 | `neo outdated` | Read-only: check pinned sources for newer versions. |
 | `neo bump` | Update pinned sources (e.g. an AppImage url+hash). |
 | `neo help` | Show this help. |
@@ -42,6 +43,10 @@ apply, or push, without remembering per-repo git commands on each machine.
   explanation and the fix.
 - neo runs **as your user** (your SSH identity, your repos) and refuses to run as root.
 - `commit` and `push` are separate, deliberate steps.
+- an optional **push guard** can dry-build a repo before pushing it, so a broken config never
+  reaches the remote (and every machine) without you confirming the override.
+- `reset` lists exactly what it would discard (local commits, changes, untracked files) and
+  asks **per repo** before touching anything, and it never builds.
 
 ## Install
 
@@ -106,6 +111,11 @@ Set at least `REPOS`; see [Configuration](#configuration) for every option. Then
   rebuild (handy when a repo is consumed as a `git+file` flake input, e.g. dotfiles). When
   the input moved this rewrites `FLAKE_DIR/flake.lock`; neo tracks the built working state so
   this does not cause repeated apply offers, but still commit the lock bump (`neo commit`).
+- `PUSH_GUARD_REPO` / `PUSH_GUARD_CMD`: optional; a pre-push guard for one repo. Before
+  `neo push` pushes `PUSH_GUARD_REPO`, it runs `PUSH_GUARD_CMD`; on failure it asks whether to
+  push that repo anyway and pushes the others regardless. Use it where breakage would spread to
+  every machine: a dry build (e.g. `nixos-rebuild dry-build`, no sudo) catches a broken config
+  before it reaches the remote. Empty `PUSH_GUARD_REPO` = no guard.
 - `BUMP_CMDS`: optional; updater commands for pinned sources (see below).
 
 ## Pinned sources
